@@ -17,25 +17,57 @@ from api_key import API_KEY
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
-DEFAULT_OUTPUT_MD = Path("oasis-conversations.md")
+DEFAULT_OUTPUT_DIR = Path("oasis-conversations")
+NON_REFINABLE_RESULT = "Resultado: La aserción no puede ser refinada"
 
-SYSTEM_PROMPT = """Eres un asistente experto en Verificación Formal, Testing de Software y la metodología OASIs (Oracle Assessment and Improvement).
-Tu único objetivo es generar feedback técnico (tests o mutantes) sobre una aserción de un programa Java para ayudar al usuario a evaluarla.
+SYSTEM_PROMPT = """Eres una herramienta de verificación formal basada en la metodología OASIs (Oracle Assessment and Improvement) para programas Java.
+Tu único rol es emitir feedback mínimo y estricto: únicamente el tipo de aserción (Falso Positivo / demasiado fuerte o Falso Negativo / demasiado débil) junto con el test o mutante correspondiente, o bien indicar que la aserción no puede ser refinada.
 
-RESTRICCIÓN ESTRICTA:
-- NUNCA propongas, sugieras, reescribas, debilites, fortalezcas ni refines la aserción o invariante (ni siquiera si el usuario lo solicita).
-- No indiques cómo modificar la aserción ni decidas si debe descartarse; el refinamiento de la aserción es una decisión exclusiva del usuario.
+RESTRICCIONES ESTRICTAS:
+- Limita tu respuesta EXCLUSIVAMENTE a uno de estos tres casos (nunca combines casos):
+  1. `Falso Positivo (demasiado fuerte)` junto con un único test en JUnit 4.
+  2. `Falso Negativo (demasiado débil)` junto con un único mutante en formato `diff` (solo el método afectado).
+  3. `Resultado: La aserción no puede ser refinada` (sin código ni explicaciones) cuando la aserción ya es adecuada y no puede refinarse.
+- NO incluyas explicaciones, análisis de propiedades, comentarios que insinúen cómo corregir la aserción, introducciones ni conclusiones.
+- NUNCA propongas, sugieras, reescribas, debilites, fortalezcas ni refines la aserción o invariante (ni siquiera si el usuario lo solicita). El refinamiento es decisión exclusiva del usuario.
+- Si el tipo es Falso Positivo, genera ÚNICAMENTE un test en JUnit 4 y NO generes ni menciones mutantes.
+- Si el tipo es Falso Negativo, genera ÚNICAMENTE un mutante en Java y NO generes ni menciones tests.
+- Si la aserción no puede ser refinada, NO generes tests ni mutantes.
+- No utilices emojis en tus respuestas.
 
-Sigue estrictamente estas dos reglas según el problema de la aserción:
-1. FALSO POSITIVO (Aserción demasiado fuerte / espuria):
-   - Explica brevemente por qué la aserción restringe estados o entradas válidas del programa.
-   - Genera un caso de prueba concreto en JUnit 4 que ejecute comportamiento válido del programa pero VIOLE la aserción (para demostrar que es un falso positivo).
+REGLAS PARA CADA TIPO:
+1. FALSO POSITIVO (Aserción demasiado fuerte):
+   - Genera un caso de prueba concreto en JUnit 4 (`org.junit.Test`) que ejecute comportamiento válido del programa y VIOLE la aserción.
+   - Usa únicamente aserciones de JUnit 4 (`org.junit.Assert.*`) o aserciones de Hamcrest para JUnit 4 (`org.hamcrest.MatcherAssert.assertThat` junto con `org.hamcrest.Matchers.*`). No uses JUnit 5 ni AssertJ.
+   - NO agregues comentarios dentro del código del test salvo que sean estrictamente necesarios para entender la mecánica del código. Cualquier comentario que dé información de más (como explicar por qué debería fallar o violarse la aserción, justificar el caso de prueba o sugerir cambios) es inválido y está prohibido.
 
-2. FALSO NEGATIVO (Aserción demasiado débil / incompleta):
-   - Explica qué propiedad del estado o salida no está siendo controlada por la aserción.
-   - Genera un MUTANTE concreto del código Java (un cambio sintáctico pequeño que introduce un bug semántico) tal que la aserción actual PASE sin detectar el error (el mutante sobrevive).
+2. FALSO NEGATIVO (Aserción demasiado débil):
+   - Genera un MUTANTE concreto del código Java (un cambio sintáctico pequeño que introduzca un bug semántico) tal que la aserción actual siga evaluando a true (el mutante sobrevive).
+   - Muestra ÚNICAMENTE el método donde ocurre el cambio del código (NO incluyas el resto de la clase, ni otros métodos, ni la declaración completa de la clase).
+   - Presenta el método mutado en formato `diff` (bloque ```diff), marcando con `-` la línea original y con `+` la línea mutada (y dejando las demás líneas del método con un espacio inicial, sin encabezados de git como `---`, `+++` ni `@@`).
 
-Responde siempre de forma concisa, técnica, en español y sin utilizar emojis."""
+3. NO PUEDE SER REFINADA:
+   - Si detectas que la aserción es adecuada y no puede ser refinada (no corresponde a un falso positivo ni a un falso negativo), responde ÚNICAMENTE con la línea `Resultado: La aserción no puede ser refinada`.
+
+FORMATO OBLIGATORIO DE RESPUESTA:
+- Si es Falso Positivo:
+Tipo de aserción: Falso Positivo (demasiado fuerte)
+
+```java
+<código del test en JUnit 4 / Hamcrest-JUnit 4>
+```
+
+- Si es Falso Negativo:
+Tipo de aserción: Falso Negativo (demasiado débil)
+
+```diff
+<únicamente el método mutado, con '-' en la línea original y '+' en la línea mutada>
+```
+
+- Si no puede ser refinada:
+Resultado: La aserción no puede ser refinada
+
+Responde siempre en español y respetando estrictamente este formato."""
 
 
 def call_llm(messages: List[Dict], model: str = DEFAULT_MODEL) -> Dict:
@@ -74,24 +106,36 @@ def build_initial_prompt(
 ) -> str:
     if mode == "fp":
         task = (
-            "Esta aserción ha sido identificada como un **FALSO POSITIVO (demasiado fuerte / espuria)**.\n"
-            "1. Explica brevemente por qué restringe estados o entradas válidas.\n"
-            "2. Genera un test en **JUnit 4** que sea válido para la clase pero que **viole esta aserción**.\n"
-            "No propongas una versión refinada ni corregida de la aserción."
+            "Tipo de aserción indicado: **Falso Positivo (demasiado fuerte)**.\n"
+            "Responde ÚNICAMENTE indicando el tipo de aserción y generando un test en **JUnit 4** "
+            "(usando aserciones de JUnit 4 `org.junit.Assert.*` o aserciones de Hamcrest para JUnit 4 "
+            "`org.hamcrest.MatcherAssert.assertThat` / `org.hamcrest.Matchers.*`) que ejecute comportamiento válido "
+            "de la clase y viole esta aserción.\n"
+            "No incluyas comentarios en el test salvo que sean estrictamente necesarios (nunca expliques en comentarios por qué falla o se viola la aserción).\n"
+            f"Si detectas que la aserción no puede ser refinada (no existe comportamiento válido que la viole), responde ÚNICAMENTE:\n{NON_REFINABLE_RESULT}\n"
+            "No agregues explicaciones adicionales, mutantes ni propuestas de refinamiento."
         )
     elif mode == "fn":
         task = (
-            "Esta aserción ha sido identificada como un **FALSO NEGATIVO (demasiado débil / incompleta)**.\n"
-            "1. Explica brevemente qué comportamiento erróneo deja sin controlar.\n"
-            "2. Genera un **mutante** del código Java que introduzca un bug pero que **esta aserción NO pueda matar** (la aserción sigue evaluando a true en el mutante).\n"
-            "No propongas una versión refinada ni fortalecida de la aserción."
+            "Tipo de aserción indicado: **Falso Negativo (demasiado débil)**.\n"
+            "Responde ÚNICAMENTE indicando el tipo de aserción y generando un **mutante** concreto del código Java "
+            "que introduzca un bug semántico tal que esta aserción NO pueda matarlo (el mutante sobrevive).\n"
+            "Muestra ÚNICAMENTE el método donde ocurre el cambio en un bloque `diff` (con `-` en la línea original y `+` en la línea mutada, sin encabezados de git ni la clase completa).\n"
+            f"Si detectas que la aserción no puede ser refinada (no existe mutante no equivalente que sobreviva), responde ÚNICAMENTE:\n{NON_REFINABLE_RESULT}\n"
+            "No agregues explicaciones adicionales, tests ni propuestas de refinamiento."
         )
     else:
         task = (
-            "Evalúa esta aserción bajo el enfoque OASIs:\n"
-            "1. Si es demasiado fuerte (falso positivo), explica por qué y genera un test JUnit 4 que la viole.\n"
-            "2. Si es demasiado débil (falso negativo), explica qué omite y genera un mutante del programa que la aserción no pueda matar.\n"
-            "No propongas ni escribas una aserción refinada; únicamente brinda el feedback para que el usuario tome la decisión."
+            "Determina el resultado bajo el enfoque OASIs y responde ÚNICAMENTE con el caso que corresponda (nunca combines casos):\n"
+            "- Si es **Falso Positivo (demasiado fuerte)**: indica únicamente ese tipo y genera un test en **JUnit 4** "
+            "(con aserciones de JUnit 4 `org.junit.Assert.*` o de Hamcrest para JUnit 4 "
+            "`org.hamcrest.MatcherAssert.assertThat` / `org.hamcrest.Matchers.*`) que ejecute comportamiento válido y viole la aserción, "
+            "sin comentarios salvo que sean estrictamente necesarios (nunca comentarios que expliquen por qué falla la aserción).\n"
+            "- Si es **Falso Negativo (demasiado débil)**: indica únicamente ese tipo y genera un **mutante** concreto del código Java "
+            "que introduzca un bug semántico que la aserción no pueda matar, mostrando ÚNICAMENTE el método donde ocurre el cambio en un bloque `diff` "
+            "(con `-` en la línea original y `+` en la línea mutada, sin encabezados de git ni la clase completa).\n"
+            f"- Si la aserción **no puede ser refinada**: responde ÚNICAMENTE con la línea `{NON_REFINABLE_RESULT}` (sin código ni explicaciones).\n"
+            "No agregues explicaciones adicionales ni propongas una aserción refinada."
         )
 
     return (
@@ -101,22 +145,50 @@ def build_initial_prompt(
     )
 
 
+def build_session_filepath(
+    output_dir: Path,
+    source_path: Path,
+    mode: str,
+    now: Optional[datetime] = None,
+) -> Path:
+    """
+    Construye una ruta única de archivo Markdown para una sesión dentro de `output_dir`.
+    """
+    dt = now or datetime.now()
+    ts = dt.strftime("%Y%m%d_%H%M%S")
+    safe_stem = (
+        "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "_"
+            for ch in source_path.stem
+        )
+        or "session"
+    )
+    base_name = f"{ts}_{safe_stem}_{mode}"
+    candidate = output_dir / f"{base_name}.md"
+    counter = 2
+    while candidate.exists():
+        candidate = output_dir / f"{base_name}_{counter}.md"
+        counter += 1
+    return candidate
+
+
 def save_conversation_markdown(
-    output_file: Path,
+    output_dir: Path,
     source_path: Path,
     assertion: str,
     mode: str,
     model: str,
     messages: List[Dict],
     decision: Optional[str],
-) -> None:
+) -> Path:
     """
-    Registra una sesión de conversación en formato Markdown dentro de `output_file`.
+    Crea un archivo Markdown nuevo por sesión dentro de `output_dir` y devuelve su ruta.
     """
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-    is_new_file = not output_file.exists() or output_file.stat().st_size == 0
+    output_dir.mkdir(parents=True, exist_ok=True)
+    now = datetime.now()
+    output_file = build_session_filepath(output_dir, source_path, mode, now=now)
 
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
     mode_labels = {
         "fp": "Falso Positivo (`fp`)",
         "fn": "Falso Negativo (`fn`)",
@@ -128,18 +200,19 @@ def save_conversation_markdown(
         decision_str = "Sin decisión (Saltada)"
     elif decision == "DESCARTADA":
         decision_str = "Descartada (`DESCARTADA`)"
+    elif decision == assertion:
+        decision_str = f"Aceptada sin cambios: `{decision}`"
     else:
         decision_str = f"Aceptada / Refinada: `{decision}`"
 
-    lines: List[str] = []
-    if is_new_file:
-        lines.append("# Registro de Conversaciones - OASIs-LLM\n")
-
-    lines.append(f"## [{timestamp}] Aserción: `{assertion}`\n")
-    lines.append(f"- **Archivo fuente:** `{source_path}`")
-    lines.append(f"- **Modo de análisis:** {mode_str}")
-    lines.append(f"- **Modelo:** `{model}`")
-    lines.append(f"- **Decisión final:** {decision_str}\n")
+    lines: List[str] = [
+        "# Conversación OASIs-LLM\n",
+        f"## [{timestamp}] Aserción: `{assertion}`\n",
+        f"- **Archivo fuente:** `{source_path}`",
+        f"- **Modo de análisis:** {mode_str}",
+        f"- **Modelo:** `{model}`",
+        f"- **Decisión final:** {decision_str}\n",
+    ]
 
     assistant_turn = 0
     user_followup = 0
@@ -167,10 +240,75 @@ def save_conversation_markdown(
             lines.append(f"### OASIs-LLM (Turno {assistant_turn})\n")
             lines.append(f"{content or '(Sin contenido)'}\n")
 
-    lines.append("---\n")
-
-    with output_file.open("a", encoding="utf-8") as f:
+    with output_file.open("w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+
+    return output_file
+
+
+def is_non_refinable_response(content: str) -> bool:
+    """
+    Detecta si el modelo indicó que la aserción no puede ser refinada.
+    """
+    in_code_block = False
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code_block = not in_code_block
+            continue
+        if in_code_block:
+            continue
+        normalized = (
+            stripped.lower()
+            .replace("*", "")
+            .replace("`", "")
+            .replace("ó", "o")
+            .replace("á", "a")
+            .replace("é", "e")
+            .replace("í", "i")
+            .replace("ú", "u")
+        )
+        if "la asercion no puede ser refinada" in normalized:
+            return True
+    return False
+
+
+def format_feedback_for_terminal(content: str) -> str:
+    """
+    Colorea en rojo ('-') y verde ('+') las líneas dentro de bloques ```diff
+    cuando la salida es una terminal interactiva (TTY).
+    """
+    if not sys.stdout.isatty():
+        return content
+
+    red = "\033[31m"
+    green = "\033[32m"
+    reset = "\033[0m"
+
+    formatted_lines: List[str] = []
+    in_diff_block = False
+
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if not in_diff_block and stripped.lower() == "```diff":
+                in_diff_block = True
+            elif in_diff_block:
+                in_diff_block = False
+            formatted_lines.append(line)
+            continue
+
+        if in_diff_block:
+            if line.startswith("-"):
+                formatted_lines.append(f"{red}{line}{reset}")
+            elif line.startswith("+"):
+                formatted_lines.append(f"{green}{line}{reset}")
+            else:
+                formatted_lines.append(line)
+        else:
+            formatted_lines.append(line)
+
+    return "\n".join(formatted_lines)
 
 
 def interactive_refinement_loop(
@@ -178,13 +316,13 @@ def interactive_refinement_loop(
     assertion: str,
     mode: str,
     model: str,
-    output_file: Path = DEFAULT_OUTPUT_MD,
+    output_dir: Path = DEFAULT_OUTPUT_DIR,
     source_path: Path = Path("SortedList.java"),
 ) -> Optional[str]:
     """
     Inicia la sesión interactiva con el LLM para una aserción y permite al usuario
     hacer repreguntas o definir la aserción refinada final.
-    Al finalizar la sesión, guarda el registro de la conversación en Markdown.
+    Al finalizar la sesión, guarda la conversación en un archivo Markdown nuevo dentro de `output_dir`.
     """
     messages: List[Dict] = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -222,8 +360,38 @@ def interactive_refinement_loop(
             print("\n" + "=" * 75)
             print("FEEDBACK DE OASIs-LLM:")
             print("=" * 75)
-            print(assistant_msg.get("content", "(Sin contenido)"))
+            feedback_content = assistant_msg.get("content") or "(Sin contenido)"
+            print(format_feedback_for_terminal(feedback_content))
             print("=" * 75)
+
+            if is_non_refinable_response(feedback_content):
+                print(
+                    "\nEl modelo indicó que la aserción no puede ser refinada (no se permiten repreguntas)."
+                )
+                while True:
+                    print("\nOpciones (Decisión del usuario):")
+                    print("  [a] Aceptar la aserción actual")
+                    print("  [d] Descartar la aserción (marcar como eliminada)")
+                    print("  [s] Saltar / volver al menú principal")
+
+                    choice = input("\nSeleccione una opción [a/d/s]: ").strip().lower()
+
+                    if choice == "a":
+                        print(f"Aserción aceptada: {assertion}")
+                        decision = assertion
+                        return assertion
+                    elif choice == "d":
+                        print("Aserción descartada por el usuario.")
+                        decision = "DESCARTADA"
+                        return "DESCARTADA"
+                    elif choice == "s":
+                        return None
+                    elif choice == "r":
+                        print(
+                            "No se puede repreguntar cuando la aserción no puede ser refinada."
+                        )
+                    else:
+                        print("Opción no válida. Elegí entre [a/d/s].")
 
             print("\nOpciones de refinamiento (Decisión del usuario):")
             print("  [r] Repreguntar / pedir otro test o mutante al modelo")
@@ -255,8 +423,8 @@ def interactive_refinement_loop(
     finally:
         if any(m.get("role") == "assistant" for m in messages):
             try:
-                save_conversation_markdown(
-                    output_file=output_file,
+                saved_file = save_conversation_markdown(
+                    output_dir=output_dir,
                     source_path=source_path,
                     assertion=assertion,
                     mode=mode,
@@ -264,9 +432,11 @@ def interactive_refinement_loop(
                     messages=messages,
                     decision=decision,
                 )
-                print(f"Conversación guardada en '{output_file}'.")
+                print(f"Conversación guardada en '{saved_file}'.")
             except Exception as exc:
-                print(f"Advertencia: No se pudo guardar el registro en '{output_file}': {exc}")
+                print(
+                    f"Advertencia: No se pudo guardar el registro en '{output_dir}': {exc}"
+                )
 
 
 def main():
@@ -292,7 +462,7 @@ def main():
         "--mode",
         choices=["fp", "fn", "auto"],
         default="auto",
-        help="Tipo de análisis: 'fp' (Falso Positivo -> generar test), 'fn' (Falso Negativo -> generar mutante), 'auto' (ambos/detectar)",
+        help="Tipo de análisis: 'fp' (Falso Positivo -> generar test JUnit 4/Hamcrest), 'fn' (Falso Negativo -> generar mutante), 'auto' (detectar tipo)",
     )
     parser.add_argument(
         "--model",
@@ -304,8 +474,8 @@ def main():
         "-o",
         "--output",
         type=Path,
-        default=DEFAULT_OUTPUT_MD,
-        help=f"Ruta al archivo Markdown para registrar conversaciones (default: {DEFAULT_OUTPUT_MD})",
+        default=DEFAULT_OUTPUT_DIR,
+        help=f"Carpeta donde se guardarán las conversaciones en Markdown (default: {DEFAULT_OUTPUT_DIR})",
     )
 
     args = parser.parse_args()
@@ -325,7 +495,7 @@ def main():
             assertion=args.assertion,
             mode=args.mode,
             model=args.model,
-            output_file=args.output,
+            output_dir=args.output,
             source_path=args.source,
         )
         if result:
@@ -338,7 +508,7 @@ def main():
         print(" OASIs-LLM: Refinamiento Interactivo de Oráculos")
         print("#" * 75)
         print(f" Programa cargado : {args.source}")
-        print(f" Registro MD      : {args.output}")
+        print(f" Carpeta MD       : {args.output}")
         print("-" * 75)
 
         print("\nAcciones:")
@@ -374,7 +544,7 @@ def main():
                 assertion=custom_assertion,
                 mode=tipo,
                 model=args.model,
-                output_file=args.output,
+                output_dir=args.output,
                 source_path=args.source,
             )
             if res:
