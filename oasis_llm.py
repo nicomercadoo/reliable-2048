@@ -6,7 +6,6 @@ utilizando LLMs a través de OpenRouter.
 
 import argparse
 import json
-import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -20,53 +19,23 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
 DEFAULT_OUTPUT_MD = Path("oasis-conversations.md")
 
-# Regex para extraer (invariante, tipo_comentario) junto con el punto de programa
-INV_REGEX = re.compile(
-    r"^(.+?)\s*#\s*(too strong.*|.*spurious.*|.*incorrect.*|.*weak.*|.*trivial.*)$",
-    re.IGNORECASE | re.MULTILINE,
-)
-
 SYSTEM_PROMPT = """Eres un asistente experto en Verificación Formal, Testing de Software y la metodología OASIs (Oracle Assessment and Improvement).
-Tu objetivo es ayudar al usuario (quien toma la decisión final) a evaluar y refinar aserciones/invariantes sobre un programa Java.
+Tu único objetivo es generar feedback técnico (tests o mutantes) sobre una aserción de un programa Java para ayudar al usuario a evaluarla.
+
+RESTRICCIÓN ESTRICTA:
+- NUNCA propongas, sugieras, reescribas, debilites, fortalezcas ni refines la aserción o invariante (ni siquiera si el usuario lo solicita).
+- No indiques cómo modificar la aserción ni decidas si debe descartarse; el refinamiento de la aserción es una decisión exclusiva del usuario.
 
 Sigue estrictamente estas dos reglas según el problema de la aserción:
 1. FALSO POSITIVO (Aserción demasiado fuerte / espuria):
    - Explica brevemente por qué la aserción restringe estados o entradas válidas del programa.
-   - Genera un caso de prueba concreto en JUnit 4 que ejecute comportamiento válido del programa pero VIOLE la aserción (para demostrar que es un falso positivo y eliminarla si fue inferida por Daikon).
-   - Sugiere cómo debilitar o corregir la aserción.
+   - Genera un caso de prueba concreto en JUnit 4 que ejecute comportamiento válido del programa pero VIOLE la aserción (para demostrar que es un falso positivo).
 
 2. FALSO NEGATIVO (Aserción demasiado débil / incompleta):
    - Explica qué propiedad del estado o salida no está siendo controlada por la aserción.
    - Genera un MUTANTE concreto del código Java (un cambio sintáctico pequeño que introduce un bug semántico) tal que la aserción actual PASE sin detectar el error (el mutante sobrevive).
-   - Sugiere cómo fortalecer la aserción para que mate a ese mutante.
 
-Responde siempre de forma concisa, técnica y en español."""
-
-
-def extract_tagged_invariants(daikon_file: Path) -> List[Tuple[str, str, str]]:
-    """
-    Lee el archivo de salida de Daikon y devuelve una lista de tuplas:
-    (program_point, invariant, comment)
-    """
-    if not daikon_file.exists():
-        return []
-
-    results: List[Tuple[str, str, str]] = []
-    current_ppt = "GLOBAL"
-
-    for line in daikon_file.read_text(encoding="utf-8").splitlines():
-        line_stripped = line.strip()
-        if ":::" in line_stripped and not line_stripped.startswith("="):
-            current_ppt = line_stripped
-            continue
-
-        match = INV_REGEX.match(line_stripped)
-        if match:
-            inv = match.group(1).strip()
-            comment = match.group(2).strip()
-            results.append((current_ppt, inv, comment))
-
-    return results
+Responde siempre de forma concisa, técnica, en español y sin utilizar emojis."""
 
 
 def call_llm(messages: List[Dict], model: str = DEFAULT_MODEL) -> Dict:
@@ -102,33 +71,31 @@ def build_initial_prompt(
     source_code: str,
     assertion: str,
     mode: str,
-    ppt: Optional[str] = None,
 ) -> str:
-    ppt_info = f"\nPunto de programa (Daikon PPT): `{ppt}`" if ppt else ""
-
     if mode == "fp":
         task = (
             "Esta aserción ha sido identificada como un **FALSO POSITIVO (demasiado fuerte / espuria)**.\n"
-            "1. Genera un test en **JUnit 4** que sea válido para la clase pero que **viole esta aserción**.\n"
-            "2. Propón una versión refinada de la aserción (o indica si debe descartarse por completo)."
+            "1. Explica brevemente por qué restringe estados o entradas válidas.\n"
+            "2. Genera un test en **JUnit 4** que sea válido para la clase pero que **viole esta aserción**.\n"
+            "No propongas una versión refinada ni corregida de la aserción."
         )
     elif mode == "fn":
         task = (
             "Esta aserción ha sido identificada como un **FALSO NEGATIVO (demasiado débil / incompleta)**.\n"
-            "1. Genera un **mutante** del código Java que introduzca un bug pero que **esta aserción NO pueda matar** (la aserción sigue evaluando a true en el mutante).\n"
-            "2. Propón cómo refinar/fortalecer la aserción para que logre matar al mutante."
+            "1. Explica brevemente qué comportamiento erróneo deja sin controlar.\n"
+            "2. Genera un **mutante** del código Java que introduzca un bug pero que **esta aserción NO pueda matar** (la aserción sigue evaluando a true en el mutante).\n"
+            "No propongas una versión refinada ni fortalecida de la aserción."
         )
     else:
         task = (
             "Evalúa esta aserción bajo el enfoque OASIs:\n"
-            "1. Si es demasiado fuerte (falso positivo), genera un test JUnit 4 que la viole.\n"
-            "2. Si es demasiado débil (falso negativo), genera un mutante del programa que la aserción no pueda matar.\n"
-            "3. Propón una versión refinada de la aserción para que el usuario tome la decisión final."
+            "1. Si es demasiado fuerte (falso positivo), explica por qué y genera un test JUnit 4 que la viole.\n"
+            "2. Si es demasiado débil (falso negativo), explica qué omite y genera un mutante del programa que la aserción no pueda matar.\n"
+            "No propongas ni escribas una aserción refinada; únicamente brinda el feedback para que el usuario tome la decisión."
         )
 
     return (
-        f"### Código Fuente del Programa:\n```java\n{source_code}\n```\n"
-        f"{ppt_info}\n"
+        f"### Código Fuente del Programa:\n```java\n{source_code}\n```\n\n"
         f"### Aserción a evaluar:\n`{assertion}`\n\n"
         f"### Tarea solicitada:\n{task}"
     )
@@ -137,7 +104,6 @@ def build_initial_prompt(
 def save_conversation_markdown(
     output_file: Path,
     source_path: Path,
-    ppt: Optional[str],
     assertion: str,
     mode: str,
     model: str,
@@ -161,17 +127,16 @@ def save_conversation_markdown(
     if decision is None:
         decision_str = "Sin decisión (Saltada)"
     elif decision == "DESCARTADA":
-        decision_str = "🗑️ Descartada (`DESCARTADA`)"
+        decision_str = "Descartada (`DESCARTADA`)"
     else:
-        decision_str = f"✅ Aceptada / Refinada: `{decision}`"
+        decision_str = f"Aceptada / Refinada: `{decision}`"
 
     lines: List[str] = []
     if is_new_file:
         lines.append("# Registro de Conversaciones - OASIs-LLM\n")
 
-    lines.append(f"## 🕒 [{timestamp}] Aserción: `{assertion}`\n")
+    lines.append(f"## [{timestamp}] Aserción: `{assertion}`\n")
     lines.append(f"- **Archivo fuente:** `{source_path}`")
-    lines.append(f"- **Punto de programa (PPT):** `{ppt or 'N/A'}`")
     lines.append(f"- **Modo de análisis:** {mode_str}")
     lines.append(f"- **Modelo:** `{model}`")
     lines.append(f"- **Decisión final:** {decision_str}\n")
@@ -186,7 +151,7 @@ def save_conversation_markdown(
         if role == "system":
             continue
         elif role == "user" and idx == 1:
-            lines.append("### 👤 Prompt Inicial")
+            lines.append("### Prompt Inicial")
             lines.append("<details>")
             lines.append(
                 "<summary>Ver prompt inicial enviado (incluye código fuente)</summary>\n"
@@ -195,11 +160,11 @@ def save_conversation_markdown(
             lines.append("\n</details>\n")
         elif role == "user":
             user_followup += 1
-            lines.append(f"### 👤 Usuario (Repregunta {user_followup})\n")
+            lines.append(f"### Usuario (Repregunta {user_followup})\n")
             lines.append(f"{content}\n")
         elif role == "assistant":
             assistant_turn += 1
-            lines.append(f"### 🤖 OASIs-LLM (Turno {assistant_turn})\n")
+            lines.append(f"### OASIs-LLM (Turno {assistant_turn})\n")
             lines.append(f"{content or '(Sin contenido)'}\n")
 
     lines.append("---\n")
@@ -212,7 +177,6 @@ def interactive_refinement_loop(
     source_code: str,
     assertion: str,
     mode: str,
-    ppt: Optional[str],
     model: str,
     output_file: Path = DEFAULT_OUTPUT_MD,
     source_path: Path = Path("SortedList.java"),
@@ -226,18 +190,18 @@ def interactive_refinement_loop(
         {"role": "system", "content": SYSTEM_PROMPT},
         {
             "role": "user",
-            "content": build_initial_prompt(source_code, assertion, mode, ppt),
+            "content": build_initial_prompt(source_code, assertion, mode),
         },
     ]
     decision: Optional[str] = None
 
     try:
         while True:
-            print("\n⏳ Consultando al modelo (con reasoning activado)...")
+            print("\nConsultando al modelo (con reasoning activado)...")
             try:
                 assistant_msg = call_llm(messages, model=model)
             except Exception as e:
-                print(f"❌ Error al consultar la API: {e}")
+                print(f"Error al consultar la API: {e}")
                 return None
 
             # Preservar el mensaje del asistente junto con reasoning_details sin modificar
@@ -256,7 +220,7 @@ def interactive_refinement_loop(
             messages.append(preserved_msg)
 
             print("\n" + "=" * 75)
-            print("🤖 FEEDBACK DE OASIs-LLM:")
+            print("FEEDBACK DE OASIs-LLM:")
             print("=" * 75)
             print(assistant_msg.get("content", "(Sin contenido)"))
             print("=" * 75)
@@ -276,11 +240,11 @@ def interactive_refinement_loop(
             elif choice == "a":
                 refined = input("Ingresá la aserción refinada final: ").strip()
                 if refined:
-                    print(f"✅ Aserción refinada registrada: {refined}")
+                    print(f"Aserción refinada registrada: {refined}")
                     decision = refined
                     return refined
             elif choice == "d":
-                print("🗑️  Aserción descartada por el usuario.")
+                print("Aserción descartada por el usuario.")
                 decision = "DESCARTADA"
                 return "DESCARTADA"
             elif choice == "s":
@@ -294,16 +258,15 @@ def interactive_refinement_loop(
                 save_conversation_markdown(
                     output_file=output_file,
                     source_path=source_path,
-                    ppt=ppt,
                     assertion=assertion,
                     mode=mode,
                     model=model,
                     messages=messages,
                     decision=decision,
                 )
-                print(f"📝 Conversación guardada en '{output_file}'.")
+                print(f"Conversación guardada en '{output_file}'.")
             except Exception as exc:
-                print(f"⚠️  No se pudo guardar el registro en '{output_file}': {exc}")
+                print(f"Advertencia: No se pudo guardar el registro en '{output_file}': {exc}")
 
 
 def main():
@@ -318,18 +281,11 @@ def main():
         help="Ruta al archivo fuente Java (default: SortedList.java)",
     )
     parser.add_argument(
-        "-d",
-        "--daikon",
-        type=Path,
-        default=Path("daikon-output-sortedlist.txt"),
-        help="Ruta al archivo de invariantes de Daikon (default: daikon-output-sortedlist.txt)",
-    )
-    parser.add_argument(
         "-a",
         "--assertion",
         type=str,
         default=None,
-        help="Evaluar una aserción específica pasada por parámetro en vez de listar las de Daikon",
+        help="Evaluar una aserción específica pasada por parámetro en modo directo",
     )
     parser.add_argument(
         "-m",
@@ -355,7 +311,7 @@ def main():
     args = parser.parse_args()
 
     if not args.source.exists():
-        print(f"❌ Error: No se encontró el código fuente en '{args.source}'.")
+        print(f"Error: No se encontró el código fuente en '{args.source}'.")
         print("Indicá la ruta correcta con: python3 oasis_llm.py -s ruta/a/Clase.java")
         sys.exit(1)
 
@@ -368,7 +324,6 @@ def main():
             source_code=source_code,
             assertion=args.assertion,
             mode=args.mode,
-            ppt=None,
             model=args.model,
             output_file=args.output,
             source_path=args.source,
@@ -377,36 +332,19 @@ def main():
             refined_decisions.append((args.assertion, result))
         sys.exit(0)
 
-    # Modo 2: Menú interactivo levantando invariantes comentados del archivo Daikon
-    tagged_invariants = extract_tagged_invariants(args.daikon)
-
+    # Modo 2: Menú interactivo
     while True:
         print("\n" + "#" * 75)
-        print(" 🛠️  OASIs-LLM: Refinamiento Interactivo de Oráculos")
+        print(" OASIs-LLM: Refinamiento Interactivo de Oráculos")
         print("#" * 75)
         print(f" Programa cargado : {args.source}")
-        print(
-            f" Archivo Daikon   : {args.daikon} ({len(tagged_invariants)} invariantes marcados)"
-        )
         print(f" Registro MD      : {args.output}")
         print("-" * 75)
 
-        if tagged_invariants:
-            print("Invariantes extraídos del archivo Daikon:")
-            for idx, (ppt, inv, comment) in enumerate(tagged_invariants, start=1):
-                print(f"  [{idx:2d}] {inv}   # ({comment}) -> [{ppt}]")
-        else:
-            print(
-                "  (No se encontraron invariantes marcados con # en el archivo Daikon)"
-            )
-
         print("\nAcciones:")
-        print("  [1..N] Seleccionar un invariante de la lista para analizar")
-        print(
-            "  [c]    Ingresar una aserción manualmente (ej. probar un Falso Negativo / débil)"
-        )
-        print("  [v]    Ver resumen de decisiones de refinamiento tomadas")
-        print("  [q]    Salir")
+        print("  [e] Evaluar una aserción")
+        print("  [v] Ver resumen de decisiones de refinamiento tomadas")
+        print("  [q] Salir")
 
         sel = input("\nElegí una opción: ").strip().lower()
 
@@ -418,10 +356,8 @@ def main():
                 print("Aún no se registraron refinamientos.")
             for orig, final in refined_decisions:
                 print(f" - Original : {orig}\n   Decisión : {final}\n")
-        elif sel == "c":
-            custom_assertion = input(
-                "Ingresá la aserción Java/JML/Daikon a evaluar: "
-            ).strip()
+        elif sel == "e":
+            custom_assertion = input("Ingresá la aserción a evaluar: ").strip()
             if not custom_assertion:
                 continue
             tipo = (
@@ -437,50 +373,14 @@ def main():
                 source_code=source_code,
                 assertion=custom_assertion,
                 mode=tipo,
-                ppt="CUSTOM",
                 model=args.model,
                 output_file=args.output,
                 source_path=args.source,
             )
             if res:
                 refined_decisions.append((custom_assertion, res))
-        elif sel.isdigit():
-            idx = int(sel) - 1
-            if 0 <= idx < len(tagged_invariants):
-                ppt, inv, comment = tagged_invariants[idx]
-                # Inferir modo por defecto según el comentario en el archivo Daikon
-                inferred_mode = "fp"
-                if "weak" in comment.lower() or "trivial" in comment.lower():
-                    inferred_mode = "fn"
-
-                print(f"\nAnalizando: `{inv}` (Detectado como {comment})")
-                override = (
-                    input(
-                        f"Modo sugerido: {'Falso Positivo (Generar Test)' if inferred_mode == 'fp' else 'Falso Negativo (Generar Mutante)'}. "
-                        "Presioná Enter para confirmar o escribí [fp/fn/auto]: "
-                    )
-                    .strip()
-                    .lower()
-                )
-                chosen_mode = (
-                    override if override in ("fp", "fn", "auto") else inferred_mode
-                )
-
-                res = interactive_refinement_loop(
-                    source_code=source_code,
-                    assertion=inv,
-                    mode=chosen_mode,
-                    ppt=ppt,
-                    model=args.model,
-                    output_file=args.output,
-                    source_path=args.source,
-                )
-                if res:
-                    refined_decisions.append((inv, res))
-            else:
-                print("❌ Número fuera de rango.")
         else:
-            print("❌ Opción no reconocida.")
+            print("Error: Opción no reconocida.")
 
 
 if __name__ == "__main__":
