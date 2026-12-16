@@ -1,471 +1,383 @@
 #!/usr/bin/env python3
 """
-OASIs-LLM CLI: Herramienta interactiva para evaluación y refinamiento de oráculos
-utilizando LLMs a través de OpenRouter.
+OASIs-LLM CLI: interfaz de terminal para evaluar y refinar oráculos con LLMs
+(OpenRouter). La lógica vive en oasis_llm_core.py.
+
+Interfaz inline: todo lo que se imprime queda en el scrollback como historial.
+Ctrl+C / Ctrl+D salen (de la sesión actual, o de la CLI desde el menú principal).
 """
 
 import argparse
-import json
 import os
 import re
+import shutil
 import sys
-from datetime import datetime
+import textwrap
+import threading
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import requests
+from oasis_llm_core import (
+    DEFAULT_MODEL,
+    DEFAULT_OUTPUT_DIR,
+    MissingApiKeyError,
+    OasisSession,
+    resolve_api_key,
+)
 
-API_KEY: Optional[str] = None
+try:
+    import readline
+except ImportError:  # p. ej. Windows
+    readline = None
 
+try:
+    import select
+    import termios
+    import tty
+except ImportError:
+    termios = None
 
-def resolve_api_key(cli_key: Optional[str] = None) -> str:
-    """Prioridad: argumento --api-key > variable OPENROUTER_API_KEY > api_key.py"""
-    key = cli_key or os.environ.get("OPENROUTER_API_KEY")
-    if key:
-        return key
-    try:
-        from api_key import API_KEY as file_key
-    except ImportError:
-        print(
-            "❌ No se encontró API key: usá --api-key, la variable OPENROUTER_API_KEY "
-            "o creá api_key.py con API_KEY = '...'"
-        )
-        sys.exit(1)
-    return file_key
+# ---------------------------------------------------------------------------
+# Estilos y cajas
+# ---------------------------------------------------------------------------
 
-
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
-DEFAULT_OUTPUT_DIR = Path("oasis-conversations")
-NON_REFINABLE_RESULT = "Resultado: La aserción no puede ser refinada"
-
-SYSTEM_PROMPT = """Eres una herramienta de verificación formal basada en la metodología OASIs (Oracle Assessment and Improvement) para programas Java.
-Tu único rol es emitir feedback mínimo y estricto: únicamente el tipo de aserción (Falso Positivo / demasiado fuerte o Falso Negativo / demasiado débil) junto con el test o mutante correspondiente, o bien indicar que la aserción no puede ser refinada.
-
-RESTRICCIONES ESTRICTAS:
-- Limita tu respuesta EXCLUSIVAMENTE a uno de estos tres casos (nunca combines casos):
-  1. `Falso Positivo (demasiado fuerte)` junto con un único test en JUnit 4.
-  2. `Falso Negativo (demasiado débil)` junto con un único mutante en formato `diff` (solo el método afectado).
-  3. `Resultado: La aserción no puede ser refinada` (sin código ni explicaciones) cuando la aserción ya es adecuada y no puede refinarse.
-- NO incluyas explicaciones, análisis de propiedades, comentarios que insinúen cómo corregir la aserción, introducciones ni conclusiones.
-- NUNCA propongas, sugieras, reescribas, debilites, fortalezcas ni refines la aserción o invariante (ni siquiera si el usuario lo solicita). El refinamiento es decisión exclusiva del usuario.
-- Si el tipo es Falso Positivo, genera ÚNICAMENTE un test en JUnit 4 y NO generes ni menciones mutantes.
-- Si el tipo es Falso Negativo, genera ÚNICAMENTE un mutante en Java y NO generes ni menciones tests.
-- Si la aserción no puede ser refinada, NO generes tests ni mutantes.
-- No utilices emojis en tus respuestas.
-
-REGLAS PARA CADA TIPO:
-1. FALSO POSITIVO (Aserción demasiado fuerte):
-   - Genera un caso de prueba concreto en JUnit 4 (`org.junit.Test`) que ejecute comportamiento válido del programa y VIOLE la aserción.
-   - Usa únicamente aserciones de JUnit 4 (`org.junit.Assert.*`) o aserciones de Hamcrest para JUnit 4 (`org.hamcrest.MatcherAssert.assertThat` junto con `org.hamcrest.Matchers.*`). No uses JUnit 5 ni AssertJ.
-   - NO agregues comentarios dentro del código del test salvo que sean estrictamente necesarios para entender la mecánica del código. Cualquier comentario que dé información de más (como explicar por qué debería fallar o violarse la aserción, justificar el caso de prueba o sugerir cambios) es inválido y está prohibido.
-
-2. FALSO NEGATIVO (Aserción demasiado débil):
-   - Genera un MUTANTE concreto del código Java (un cambio sintáctico pequeño que introduzca un bug semántico) tal que la aserción actual siga evaluando a true (el mutante sobrevive).
-   - Muestra ÚNICAMENTE el método donde ocurre el cambio del código (NO incluyas el resto de la clase, ni otros métodos, ni la declaración completa de la clase).
-   - Presenta el método mutado en formato `diff` (bloque ```diff), marcando con `-` la línea original y con `+` la línea mutada (y dejando las demás líneas del método con un espacio inicial, sin encabezados de git como `---`, `+++` ni `@@`).
-
-3. NO PUEDE SER REFINADA:
-   - Si detectas que la aserción es adecuada y no puede ser refinada (no corresponde a un falso positivo ni a un falso negativo), responde ÚNICAMENTE con la línea `Resultado: La aserción no puede ser refinada`.
-
-FORMATO OBLIGATORIO DE RESPUESTA:
-- Si es Falso Positivo:
-Tipo de aserción: Falso Positivo (demasiado fuerte)
-
-```java
-<código del test en JUnit 4 / Hamcrest-JUnit 4>
-```
-
-- Si es Falso Negativo:
-Tipo de aserción: Falso Negativo (demasiado débil)
-
-```diff
-<únicamente el método mutado, con '-' en la línea original y '+' en la línea mutada>
-```
-
-- Si no puede ser refinada:
-Resultado: La aserción no puede ser refinada
-
-Responde siempre en español y respetando estrictamente este formato."""
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
 
-def call_llm(messages: List[Dict], model: str = DEFAULT_MODEL) -> Dict:
-    """
-    Realiza la consulta a OpenRouter preservando reasoning_details.
-    """
-    headers = {
-        "Authorization": f"Bearer {API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": model,
-        "messages": messages,
-        "reasoning": {"enabled": True},
-    }
-
-    response = requests.post(
-        url=OPENROUTER_URL,
-        headers=headers,
-        data=json.dumps(payload),
-        timeout=120,
-    )
-    response.raise_for_status()
-    data = response.json()
-
-    if "choices" not in data or not data["choices"]:
-        raise RuntimeError(f"Respuesta inesperada de la API: {data}")
-
-    return data["choices"][0]["message"]
+def _ansi(code: str) -> str:
+    return f"\033[{code}m" if USE_COLOR else ""
 
 
-def build_task(mode: str) -> str:
-    """Texto de la tarea solicitada al modelo según el modo de análisis."""
-    if mode == "fp":
-        task = (
-            "Tipo de aserción indicado: **Falso Positivo (demasiado fuerte)**.\n"
-            "Responde ÚNICAMENTE indicando el tipo de aserción y generando un test en **JUnit 4** "
-            "(usando aserciones de JUnit 4 `org.junit.Assert.*` o aserciones de Hamcrest para JUnit 4 "
-            "`org.hamcrest.MatcherAssert.assertThat` / `org.hamcrest.Matchers.*`) que ejecute comportamiento válido "
-            "de la clase y viole esta aserción.\n"
-            "No incluyas comentarios en el test salvo que sean estrictamente necesarios (nunca expliques en comentarios por qué falla o se viola la aserción).\n"
-            f"Si detectas que la aserción no puede ser refinada (no existe comportamiento válido que la viole), responde ÚNICAMENTE:\n{NON_REFINABLE_RESULT}\n"
-            "No agregues explicaciones adicionales, mutantes ni propuestas de refinamiento."
-        )
-    elif mode == "fn":
-        task = (
-            "Tipo de aserción indicado: **Falso Negativo (demasiado débil)**.\n"
-            "Responde ÚNICAMENTE indicando el tipo de aserción y generando un **mutante** concreto del código Java "
-            "que introduzca un bug semántico tal que esta aserción NO pueda matarlo (el mutante sobrevive).\n"
-            "Muestra ÚNICAMENTE el método donde ocurre el cambio en un bloque `diff` (con `-` en la línea original y `+` en la línea mutada, sin encabezados de git ni la clase completa).\n"
-            f"Si detectas que la aserción no puede ser refinada (no existe mutante no equivalente que sobreviva), responde ÚNICAMENTE:\n{NON_REFINABLE_RESULT}\n"
-            "No agregues explicaciones adicionales, tests ni propuestas de refinamiento."
-        )
-    else:
-        task = (
-            "Determina el resultado bajo el enfoque OASIs y responde ÚNICAMENTE con el caso que corresponda (nunca combines casos):\n"
-            "- Si es **Falso Positivo (demasiado fuerte)**: indica únicamente ese tipo y genera un test en **JUnit 4** "
-            "(con aserciones de JUnit 4 `org.junit.Assert.*` o de Hamcrest para JUnit 4 "
-            "`org.hamcrest.MatcherAssert.assertThat` / `org.hamcrest.Matchers.*`) que ejecute comportamiento válido y viole la aserción, "
-            "sin comentarios salvo que sean estrictamente necesarios (nunca comentarios que expliquen por qué falla la aserción).\n"
-            "- Si es **Falso Negativo (demasiado débil)**: indica únicamente ese tipo y genera un **mutante** concreto del código Java "
-            "que introduzca un bug semántico que la aserción no pueda matar, mostrando ÚNICAMENTE el método donde ocurre el cambio en un bloque `diff` "
-            "(con `-` en la línea original y `+` en la línea mutada, sin encabezados de git ni la clase completa).\n"
-            f"- Si la aserción **no puede ser refinada**: responde ÚNICAMENTE con la línea `{NON_REFINABLE_RESULT}` (sin código ni explicaciones).\n"
-            "No agregues explicaciones adicionales ni propongas una aserción refinada."
-        )
+RESET = _ansi("0")
+BOLD = _ansi("1")
+DIM = _ansi("2")
+RED = _ansi("31")
+GREEN = _ansi("32")
+YELLOW = _ansi("33")
+MAGENTA = _ansi("35")
+CYAN = _ansi("36")
 
-    return task
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+# Secuencias de escape y caracteres de control (salvo \n y \t) en texto del modelo
+CONTROL_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]")
+
+Item = Tuple[str, str]  # (texto, estilo ANSI)
 
 
-def build_initial_prompt(
-    source_code: str,
-    assertion: str,
-    mode: str,
-) -> str:
-    return (
-        f"### Código Fuente del Programa:\n```java\n{source_code}\n```\n\n"
-        f"### Aserción a evaluar:\n`{assertion}`\n\n"
-        f"### Tarea solicitada:\n{build_task(mode)}"
-    )
+def term_width() -> int:
+    return max(40, min(shutil.get_terminal_size((100, 24)).columns, 100))
 
 
-def build_refinement_prompt(assertion: str, mode: str) -> str:
-    """Prompt de una iteración posterior: evalúa la versión refinada de la aserción."""
-    return (
-        f"### Aserción refinada a evaluar:\n`{assertion}`\n\n"
-        f"### Tarea solicitada:\n{build_task(mode)}"
-    )
-
-
-def build_session_filepath(
-    output_dir: Path,
-    source_path: Path,
-    mode: str,
-    now: Optional[datetime] = None,
-) -> Path:
-    """
-    Construye una ruta única de archivo Markdown para una sesión dentro de `output_dir`.
-    """
-    dt = now or datetime.now()
-    ts = dt.strftime("%Y%m%d_%H%M%S")
-    safe_stem = (
-        "".join(
-            ch if ch.isalnum() or ch in ("-", "_") else "_"
-            for ch in source_path.stem
-        )
-        or "session"
-    )
-    base_name = f"{ts}_{safe_stem}_{mode}"
-    candidate = output_dir / f"{base_name}.md"
-    counter = 2
-    while candidate.exists():
-        candidate = output_dir / f"{base_name}_{counter}.md"
-        counter += 1
-    return candidate
-
-
-def save_conversation_markdown(
-    output_dir: Path,
-    source_path: Path,
-    assertion: str,
-    mode: str,
-    model: str,
-    messages: List[Dict],
-    decision: Optional[str],
-    versions: Optional[List[str]] = None,
-) -> Path:
-    """
-    Crea un archivo Markdown nuevo por sesión dentro de `output_dir` y devuelve su ruta.
-    """
-    output_dir.mkdir(parents=True, exist_ok=True)
-    now = datetime.now()
-    output_file = build_session_filepath(output_dir, source_path, mode, now=now)
-
-    timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
-    mode_labels = {
-        "fp": "Falso Positivo (`fp`)",
-        "fn": "Falso Negativo (`fn`)",
-        "auto": "Automático (`auto`)",
-    }
-    mode_str = mode_labels.get(mode, f"`{mode}`")
-
-    if decision is None:
-        decision_str = "Sin decisión (Saltada)"
-    elif decision == assertion:
-        decision_str = f"No refinable sin cambios: `{decision}`"
-    else:
-        decision_str = f"Refinada (no refinable): `{decision}`"
-
-    lines: List[str] = [
-        "# Conversación OASIs-LLM\n",
-        f"## [{timestamp}] Aserción: `{assertion}`\n",
-        f"- **Archivo fuente:** `{source_path}`",
-        f"- **Modo de análisis:** {mode_str}",
-        f"- **Modelo:** `{model}`",
-        f"- **Decisión final:** {decision_str}\n",
-    ]
-
-    if versions:
-        lines.append("### Historial de versiones")
-        for n, version in enumerate(versions, start=1):
-            lines.append(f"{n}. `{version}`")
-        lines.append("")
-
-    assistant_turn = 0
-    user_followup = 0
-
-    for idx, msg in enumerate(messages):
-        role = msg.get("role")
-        content = (msg.get("content") or "").strip()
-
-        if role == "system":
-            continue
-        elif role == "user" and idx == 1:
-            lines.append("### Prompt Inicial")
-            lines.append("<details>")
+def box(title: str, items: List[Item], color: str = "") -> str:
+    """Dibuja un recuadro con box-drawing; cada item es (texto, estilo)."""
+    width = term_width()
+    inner = width - 4
+    label = f" {title} "[:inner] if title else ""
+    top = "╭─" + label + "─" * (width - 3 - len(label)) + "╮"
+    lines = [f"{color}{top}{RESET}"]
+    for text, style in items:
+        text = text.expandtabs(4)
+        indent = text[: len(text) - len(text.lstrip())]
+        if len(indent) >= inner // 2:
+            indent = ""
+        wrapped = textwrap.wrap(
+            text,
+            inner,
+            subsequent_indent=indent,
+            replace_whitespace=False,
+            break_long_words=True,
+        ) or [""]
+        for chunk in wrapped:
+            pad = " " * (inner - len(chunk))
             lines.append(
-                "<summary>Ver prompt inicial enviado (incluye código fuente)</summary>\n"
+                f"{color}│{RESET} {style}{chunk}{RESET}{pad} {color}│{RESET}"
             )
-            lines.append(content)
-            lines.append("\n</details>\n")
-        elif role == "user":
-            user_followup += 1
-            lines.append(f"### Usuario (Refinamiento {user_followup})\n")
-            lines.append(f"{content}\n")
-        elif role == "assistant":
-            assistant_turn += 1
-            lines.append(f"### OASIs-LLM (Turno {assistant_turn})\n")
-            lines.append(f"{content or '(Sin contenido)'}\n")
-
-    with output_file.open("w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-
-    return output_file
+    lines.append(f"{color}╰{'─' * (width - 2)}╯{RESET}")
+    return "\n".join(lines)
 
 
-def is_non_refinable_response(content: str) -> bool:
-    """
-    Detecta si el modelo indicó que la aserción no puede ser refinada.
-    """
-    in_code_block = False
-    for line in content.splitlines():
+def show(title: str, items: List[Item], color: str = "") -> None:
+    print(box(title, items, color))
+    print()
+
+
+def plain(lines: List[str], style: str = "") -> List[Item]:
+    return [(line, style) for line in lines]
+
+
+# ---------------------------------------------------------------------------
+# Presentación de la respuesta del modelo
+# ---------------------------------------------------------------------------
+
+
+def classify_response(content: str, is_final: bool) -> Tuple[str, str]:
+    """Devuelve (título, color) del recuadro según el tipo de respuesta."""
+    if is_final:
+        return "Modelo · no puede ser refinada", GREEN
+    head = content.split("```", 1)[0].lower()
+    if "falso positivo" in head:
+        return "Modelo · Falso Positivo (demasiado fuerte)", YELLOW
+    if "falso negativo" in head:
+        return "Modelo · Falso Negativo (demasiado débil)", MAGENTA
+    return "Modelo", CYAN
+
+
+def response_items(content: str) -> List[Item]:
+    """Convierte la respuesta en items: fences -> separadores, diff en rojo/verde."""
+    items: List[Item] = []
+    lang: Optional[str] = None  # lenguaje del bloque abierto, None si estamos fuera
+    for line in CONTROL_RE.sub("", content).splitlines():
         stripped = line.strip()
         if stripped.startswith("```"):
-            in_code_block = not in_code_block
-            continue
-        if in_code_block:
-            continue
-        normalized = (
-            stripped.lower()
-            .replace("*", "")
-            .replace("`", "")
-            .replace("ó", "o")
-            .replace("á", "a")
-            .replace("é", "e")
-            .replace("í", "i")
-            .replace("ú", "u")
-        )
-        if "la asercion no puede ser refinada" in normalized:
-            return True
-    return False
-
-
-def format_feedback_for_terminal(content: str) -> str:
-    """
-    Colorea en rojo ('-') y verde ('+') las líneas dentro de bloques ```diff
-    cuando la salida es una terminal interactiva (TTY).
-    """
-    if not sys.stdout.isatty():
-        return content
-
-    red = "\033[31m"
-    green = "\033[32m"
-    reset = "\033[0m"
-
-    formatted_lines: List[str] = []
-    in_diff_block = False
-
-    for line in content.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            if not in_diff_block and stripped.lower() == "```diff":
-                in_diff_block = True
-            elif in_diff_block:
-                in_diff_block = False
-            formatted_lines.append(line)
-            continue
-
-        if in_diff_block:
-            if line.startswith("-"):
-                formatted_lines.append(f"{red}{line}{reset}")
-            elif line.startswith("+"):
-                formatted_lines.append(f"{green}{line}{reset}")
+            if lang is None:
+                lang = stripped[3:].strip().lower() or "code"
+                items.append((f"┄┄ {lang} ┄┄", DIM))
             else:
-                formatted_lines.append(line)
-        else:
-            formatted_lines.append(line)
+                lang = None
+                items.append(("┄┄┄┄", DIM))
+            continue
+        style = ""
+        if lang == "diff":
+            if line.startswith("-"):
+                style = RED
+            elif line.startswith("+"):
+                style = GREEN
+        items.append((line, style))
+    return items
 
-    return "\n".join(formatted_lines)
+
+# ---------------------------------------------------------------------------
+# Entrada: edición de línea, menús de una tecla y spinner
+# ---------------------------------------------------------------------------
 
 
-def interactive_refinement_loop(
-    source_code: str,
-    assertion: str,
-    mode: str,
-    model: str,
-    output_dir: Path = DEFAULT_OUTPUT_DIR,
-    source_path: Path = Path("SortedList.java"),
-) -> Optional[str]:
-    """
-    Inicia la sesión interactiva con el LLM para una aserción y permite al usuario
-    refinar la aserción iterativamente: en cada vuelta el modelo evalúa la última versión
-    ingresada por el usuario. La sesión termina sola cuando el modelo indica que la
-    aserción no puede ser refinada (la última versión queda como decisión final), o
-    cuando el usuario sale sin decisión.
-    Al finalizar la sesión, guarda la conversación en un archivo Markdown nuevo dentro de `output_dir`.
-    """
-    messages: List[Dict] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": build_initial_prompt(source_code, assertion, mode),
-        },
-    ]
-    decision: Optional[str] = None
-    current = assertion
-    versions: List[str] = [assertion]
-
+def setup_line_editing() -> None:
+    """Historial solo de esta ejecución y atajos de edición."""
+    if readline is None:
+        return
+    readline.clear_history()
     try:
-        while True:
-            print("\nConsultando al modelo (con reasoning activado)...")
-            try:
-                assistant_msg = call_llm(messages, model=model)
-            except Exception as e:
-                print(f"Error al consultar la API: {e}")
-                return None
+        readline.set_auto_history(False)
+    except AttributeError:
+        pass
+    if "libedit" in (readline.__doc__ or ""):
+        binds = ["bind ^H ed-delete-prev-word"]
+    else:
+        binds = [
+            r'"\C-h": backward-kill-word',  # Ctrl+Backspace en la mayoría de terminales
+            r'"\e[127;5u": backward-kill-word',  # Ctrl+Backspace (CSI-u, kitty)
+            r'"\e\x7f": backward-kill-word',  # Alt+Backspace
+            r'"\e[1;5D": backward-word',  # Ctrl+Izquierda
+            r'"\e[1;5C": forward-word',  # Ctrl+Derecha
+        ]
+    for bind in binds:
+        readline.parse_and_bind(bind)
 
-            # Preservar el mensaje del asistente junto con reasoning_details sin modificar
-            preserved_msg = {
-                "role": "assistant",
-                "content": assistant_msg.get("content"),
-            }
-            if (
-                "reasoning_details" in assistant_msg
-                and assistant_msg["reasoning_details"] is not None
-            ):
-                preserved_msg["reasoning_details"] = assistant_msg.get(
-                    "reasoning_details"
-                )
 
-            messages.append(preserved_msg)
+def remember(text: str) -> None:
+    """Agrega una aserción al historial de ↑/↓ (sin duplicar la última)."""
+    if readline is None or not text:
+        return
+    n = readline.get_current_history_length()
+    if n and readline.get_history_item(n) == text:
+        return
+    readline.add_history(text)
 
-            print("\n" + "=" * 75)
-            print("FEEDBACK DE OASIs-LLM:")
-            print("=" * 75)
-            feedback_content = assistant_msg.get("content") or "(Sin contenido)"
-            print(format_feedback_for_terminal(feedback_content))
-            print("=" * 75)
 
-            if is_non_refinable_response(feedback_content):
-                print(
-                    "\nEl modelo indicó que la aserción no puede ser refinada. "
-                    "Fin de la sesión."
-                )
-                print(f"Aserción final: {current}")
-                decision = current
-                return current
-
-            print("\nOpciones (Decisión del usuario):")
-            print("  [r] Refinar la aserción (ingresar nueva versión y volver a consultar)")
-            print("  [s] Salir sin decisión / volver al menú principal")
-
-            while True:
-                choice = input("\nSeleccione una opción [r/s]: ").strip().lower()
-                if choice == "s":
-                    return None
-                if choice == "r":
-                    break
-                print("Opción no válida. Elegí entre [r/s].")
-
-            while True:
-                refined = input(
-                    "Ingresá la nueva versión de la aserción (vacío para cancelar y salir): "
-                ).strip()
-                if refined:
-                    break
-                if input("¿Salir sin decisión? [s/n]: ").strip().lower() == "s":
-                    return None
-
-            current = refined
-            versions.append(current)
-            print(f"Aserción refinada registrada: {current}")
-            messages.append(
-                {
-                    "role": "user",
-                    "content": build_refinement_prompt(current, mode),
-                }
-            )
+def read_line(prompt: str, prefill: str = "") -> str:
+    """Lee una línea con edición (cursor, Ctrl+Backspace, ↑/↓ historial)."""
+    interactive = readline is not None and sys.stdin.isatty()
+    shown = prompt
+    if interactive:
+        # Los escapes ANSI del prompt van entre \001..\002 para que readline
+        # calcule bien el ancho.
+        shown = ANSI_RE.sub(lambda m: f"\001{m.group(0)}\002", prompt)
+    hidden = False
+    if interactive and prefill:
+        readline.set_startup_hook(lambda: readline.insert_text(prefill))
+        # La línea precargada ya es la última del historial: se oculta mientras se
+        # edita para que la primera ↑ vaya directo a la versión anterior.
+        n = readline.get_current_history_length()
+        if n and readline.get_history_item(n) == prefill:
+            readline.remove_history_item(n - 1)
+            hidden = True
+    try:
+        return input(shown).strip()
     finally:
-        if any(m.get("role") == "assistant" for m in messages):
-            try:
-                saved_file = save_conversation_markdown(
-                    output_dir=output_dir,
-                    source_path=source_path,
-                    assertion=assertion,
-                    mode=mode,
-                    model=model,
-                    messages=messages,
-                    decision=decision,
-                    versions=versions,
-                )
-                print(f"Conversación guardada en '{saved_file}'.")
-            except Exception as exc:
-                print(
-                    f"Advertencia: No se pudo guardar el registro en '{output_dir}': {exc}"
-                )
+        if interactive:
+            readline.set_startup_hook(None)
+        if hidden:
+            readline.add_history(prefill)
 
 
-def main():
+def read_key(prompt: str, keys: Dict[str, str], default: Optional[str] = None) -> str:
+    """Menú de una sola tecla (sin Enter). `keys` mapea tecla -> etiqueta."""
+    print(prompt, end=" ", flush=True)
+    if termios is None or not sys.stdin.isatty():
+        while True:
+            line = sys.stdin.readline()
+            if line == "":
+                raise EOFError
+            key = line.strip()[:1].lower() or (default or "")
+            if key in keys:
+                print(f"» {keys[key]}")
+                return key
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        while True:
+            raw = os.read(fd, 1)
+            if not raw or raw == b"\x04":
+                raise EOFError
+            if raw == b"\x03":
+                raise KeyboardInterrupt
+            if raw == b"\x1b":  # descartar secuencias de flechas, etc.
+                while select.select([fd], [], [], 0.02)[0]:
+                    os.read(fd, 32)
+                continue
+            key = raw.decode("utf-8", "ignore").lower()
+            if key in ("\r", "\n") and default:
+                key = default
+            if key in keys:
+                break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+    print(f"» {keys[key]}")
+    return key
+
+
+def ask_model(session: OasisSession) -> Tuple[str, float]:
+    """Consulta al modelo mostrando un spinner; devuelve (contenido, segundos)."""
+    start = time.monotonic()
+    if not sys.stdout.isatty():
+        print("Consultando al modelo...")
+        return session.record(session.fetch()), time.monotonic() - start
+
+    result: Dict[str, object] = {}
+
+    def work() -> None:
+        try:
+            result["msg"] = session.fetch()
+        except BaseException as exc:  # se relanza en el hilo principal
+            result["error"] = exc
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    i = 0
+    try:
+        while worker.is_alive():
+            elapsed = int(time.monotonic() - start)
+            sys.stdout.write(
+                f"\r\033[2K{DIM}{frames[i % len(frames)]} Consultando al modelo… {elapsed}s{RESET}"
+            )
+            sys.stdout.flush()
+            i += 1
+            worker.join(0.1)
+    finally:
+        sys.stdout.write("\r\033[2K")
+        sys.stdout.flush()
+    if "error" in result:
+        raise result["error"]  # type: ignore[misc]
+    return session.record(result["msg"]), time.monotonic() - start  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# Sesión interactiva
+# ---------------------------------------------------------------------------
+
+PROMPT = f"{BOLD}{CYAN}❯{RESET} "
+HINT = f"{DIM}↑/↓ historial · Ctrl+Backspace borra palabra · Ctrl+C/D salir{RESET}"
+
+
+def converse(session: OasisSession) -> str:
+    """Bucle de consulta/refinamiento. Devuelve 'final' o 'error'."""
+    while True:
+        version = len(session.versions)
+        show(
+            f"Aserción v{version} · modo {session.mode}",
+            plain([session.current]),
+            CYAN,
+        )
+        try:
+            content, seconds = ask_model(session)
+        except (KeyboardInterrupt, EOFError):
+            raise
+        except Exception as exc:
+            show("Error al consultar la API", plain([str(exc)], RED), RED)
+            return "error"
+
+        final = session.is_final(content)
+        title, color = classify_response(content, final)
+        show(title, response_items(content), color)
+        print(f"{DIM}respuesta en {seconds:.0f}s{RESET}\n")
+
+        if final:
+            session.accept()
+            return "final"
+
+        print(f"Refiná la aserción según el feedback y presioná Enter. {HINT}")
+        while True:
+            new = read_line(PROMPT, prefill=session.current)
+            if new:
+                break
+        remember(new)
+        session.refine(new)
+        print()
+
+
+def run_session(session: OasisSession, output_dir: Path) -> Optional[str]:
+    """Corre una sesión completa, la guarda en Markdown y devuelve la decisión."""
+    status = "interrupted"
+    try:
+        status = converse(session)
+    except (KeyboardInterrupt, EOFError):
+        print()
+
+    saved: Optional[Path] = None
+    try:
+        saved = session.save(output_dir)
+    except Exception as exc:
+        show(
+            "No se pudo guardar el registro",
+            plain([f"{output_dir}: {exc}"], RED),
+            RED,
+        )
+
+    if status == "final":
+        title, color = "Resultado · sesión finalizada", GREEN
+        items = [("Aserción final (el modelo no puede refinarla más):", BOLD)]
+        items.append((session.decision or "", GREEN))
+    elif status == "error":
+        title, color = "Sesión terminada por error", RED
+        items = [("Sin decisión.", "")]
+    else:
+        title, color = "Sesión terminada sin decisión", YELLOW
+        items = [("Saliste antes de que el modelo indicara que no puede refinarse.", "")]
+    if len(session.versions) > 1:
+        items.append(("", ""))
+        items.append(("Historial de versiones:", BOLD))
+        for n, version in enumerate(session.versions, start=1):
+            items.append((f"{n}. {version}", ""))
+    if saved:
+        items.append(("", ""))
+        items.append((f"Conversación guardada en {saved}", DIM))
+    show(title, items, color)
+    return session.decision
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+MODE_KEYS = {"p": "fp · Falso Positivo", "n": "fn · Falso Negativo", "a": "auto"}
+MODE_BY_KEY = {"p": "fp", "n": "fn", "a": "auto"}
+KEY_BY_MODE = {v: k for k, v in MODE_BY_KEY.items()}
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="CLI de OASIs con LLMs para refinamiento de oráculos (Falsos Positivos y Falsos Negativos)."
     )
@@ -503,7 +415,6 @@ def main():
         default=DEFAULT_OUTPUT_DIR,
         help=f"Carpeta donde se guardarán las conversaciones en Markdown (default: {DEFAULT_OUTPUT_DIR})",
     )
-
     parser.add_argument(
         "-k",
         "--api-key",
@@ -511,83 +422,92 @@ def main():
         default=None,
         help="API key de OpenRouter (default: env OPENROUTER_API_KEY, o api_key.py)",
     )
-
     args = parser.parse_args()
 
-    global API_KEY
-    API_KEY = resolve_api_key(args.api_key)
+    try:
+        api_key = resolve_api_key(args.api_key)
+    except MissingApiKeyError as exc:
+        print(f"{RED}Error: {exc}{RESET}")
+        sys.exit(1)
 
     if not args.source.exists():
-        print(f"Error: No se encontró el código fuente en '{args.source}'.")
+        print(f"{RED}Error: No se encontró el código fuente en '{args.source}'.{RESET}")
         print("Indicá la ruta correcta con: python3 oasis_llm.py -s ruta/a/Clase.java")
         sys.exit(1)
 
     source_code = args.source.read_text(encoding="utf-8")
-    refined_decisions: List[Tuple[str, str]] = []
+    setup_line_editing()
 
-    # Modo 1: Aserción única pasada por CLI (-a)
-    if args.assertion:
-        result = interactive_refinement_loop(
+    def new_session(assertion: str, mode: str) -> OasisSession:
+        return OasisSession(
             source_code=source_code,
-            assertion=args.assertion,
-            mode=args.mode,
+            assertion=assertion,
+            mode=mode,
             model=args.model,
-            output_dir=args.output,
             source_path=args.source,
+            api_key=api_key,
         )
-        if result:
-            refined_decisions.append((args.assertion, result))
-        sys.exit(0)
 
-    # Modo 2: Menú interactivo
-    while True:
-        print("\n" + "#" * 75)
-        print(" OASIs-LLM: Refinamiento Interactivo de Oráculos")
-        print("#" * 75)
-        print(f" Programa cargado : {args.source}")
-        print(f" Carpeta MD       : {args.output}")
-        print("-" * 75)
+    print()
+    show(
+        "OASIs-LLM · Refinamiento interactivo de oráculos",
+        [
+            ("Programa : " + str(args.source), ""),
+            ("Modelo   : " + args.model, ""),
+            ("Salida   : " + str(args.output), ""),
+        ],
+        CYAN,
+    )
 
-        print("\nAcciones:")
-        print("  [e] Evaluar una aserción")
-        print("  [v] Ver resumen de decisiones de refinamiento tomadas")
-        print("  [q] Salir")
+    # Modo directo: una única aserción pasada por CLI
+    if args.assertion:
+        remember(args.assertion)
+        run_session(new_session(args.assertion, args.mode), args.output)
+        return
 
-        sel = input("\nElegí una opción: ").strip().lower()
-
-        if sel == "q":
-            break
-        elif sel == "v":
-            print("\n=== Resumen de Decisiones del Usuario ===")
-            if not refined_decisions:
-                print("Aún no se registraron refinamientos.")
-            for orig, final in refined_decisions:
-                print(f" - Original : {orig}\n   Decisión : {final}\n")
-        elif sel == "e":
-            custom_assertion = input("Ingresá la aserción a evaluar: ").strip()
-            if not custom_assertion:
+    decisions: List[Tuple[str, str]] = []
+    try:
+        while True:
+            choice = read_key(
+                f"{BOLD}[e]{RESET} evaluar aserción  {BOLD}[v]{RESET} ver resumen  "
+                f"{DIM}(Ctrl+C/D salir){RESET}",
+                {"e": "evaluar aserción", "v": "ver resumen"},
+            )
+            if choice == "v":
+                if decisions:
+                    items: List[Item] = []
+                    for original, final in decisions:
+                        items.append((f"Original : {original}", ""))
+                        items.append((f"Decisión : {final}", GREEN))
+                        items.append(("", ""))
+                    show("Resumen de decisiones", items[:-1], GREEN)
+                else:
+                    show("Resumen de decisiones", plain(["Aún no hay decisiones."], DIM))
                 continue
-            tipo = (
-                input(
-                    "¿Es Falso Positivo (fuerte) [fp], Falso Negativo (débil) [fn] o Auto [auto]? [fp/fn/auto]: "
+
+            try:
+                print(f"\nAserción a evaluar {HINT}")
+                assertion = read_line(PROMPT)
+                if not assertion:
+                    print()
+                    continue
+                remember(assertion)
+                mode_key = read_key(
+                    f"Modo: {BOLD}[p]{RESET} fp  {BOLD}[n]{RESET} fn  {BOLD}[a]{RESET} auto  "
+                    f"{DIM}(Enter = {args.mode}){RESET}",
+                    MODE_KEYS,
+                    default=KEY_BY_MODE[args.mode],
                 )
-                .strip()
-                .lower()
-            )
-            if tipo not in ("fp", "fn", "auto"):
-                tipo = "auto"
-            res = interactive_refinement_loop(
-                source_code=source_code,
-                assertion=custom_assertion,
-                mode=tipo,
-                model=args.model,
-                output_dir=args.output,
-                source_path=args.source,
-            )
-            if res:
-                refined_decisions.append((custom_assertion, res))
-        else:
-            print("Error: Opción no reconocida.")
+            except (KeyboardInterrupt, EOFError):
+                print()  # cancelar la carga vuelve al menú
+                continue
+
+            print()
+            result = run_session(new_session(assertion, MODE_BY_KEY[mode_key]), args.output)
+            if result:
+                decisions.append((assertion, result))
+    except (KeyboardInterrupt, EOFError):
+        print(f"\n{DIM}Hasta luego.{RESET}")
 
 
 if __name__ == "__main__":
