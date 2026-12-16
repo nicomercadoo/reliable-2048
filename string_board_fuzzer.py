@@ -297,6 +297,12 @@ class BoardCLIRunner:
         if "Exception" in result.stderr or "Error" in result.stderr:
             return result, FAIL, "Error/Exception detected in stderr"
 
+        rejection_marker = "Invalid board rejected:"
+        if rejection_marker in result.stdout:
+            after_marker = result.stdout.split(rejection_marker, 1)[1].strip()
+            detail = after_marker.splitlines()[0] if after_marker else "IllegalArgumentException"
+            return result, UNRESOLVED, f"{rejection_marker} {detail}"
+
         return result, PASS, "Clean execution"
 
 
@@ -334,6 +340,7 @@ def run_fuzzing_campaign(
 
     outcomes = {PASS: 0, FAIL: 0, UNRESOLVED: 0}
     failures: List[Dict[str, Any]] = []
+    unresolved: List[Dict[str, Any]] = []
 
     campaign_type = (
         "Mutation-Based (Invalid Boards)" if mutate else "Grammar-Based (Valid Boards)"
@@ -360,7 +367,7 @@ def run_fuzzing_campaign(
 
         outcomes[outcome] += 1
 
-        if outcome != PASS:
+        if outcome == FAIL:
             fail_info = {
                 "trial": i,
                 "mode": mode,
@@ -378,11 +385,29 @@ def run_fuzzing_campaign(
             print(f"   Size: {size} | Win: {winning_val} | Board: {board_str!r}")
             if proc and proc.stderr:
                 print(f"   Stderr: {proc.stderr.strip()[:250]}")
-        elif i % report_every == 0 or i == trials:
+        elif outcome == UNRESOLVED:
+            unresolved_info = {
+                "trial": i,
+                "mode": mode,
+                "size": size,
+                "winning_value": winning_val,
+                "board_str": board_str,
+                "moves": moves,
+                "reason": reason,
+                "returncode": proc.returncode if proc else None,
+                "stderr": proc.stderr if proc else "",
+                "stdout": proc.stdout if proc else "",
+            }
+            unresolved.append(unresolved_info)
+            if not mutate or not reason.startswith("Invalid board rejected:"):
+                print(f"⚠️  [TRIAL {i:4d}] UNRESOLVED ({mode}) - {reason}")
+                print(f"   Size: {size} | Win: {winning_val} | Board: {board_str!r}")
+
+        if i % report_every == 0 or i == trials:
             elapsed = time.time() - t_start
             rate = i / elapsed if elapsed > 0 else 0
             print(
-                f"⏳ [TRIAL {i:4d}/{trials}] Progress: PASS={outcomes[PASS]} FAIL={outcomes[FAIL]} ({rate:.1f} trials/s)"
+                f"⏳ [TRIAL {i:4d}/{trials}] Progress: PASS={outcomes[PASS]} FAIL={outcomes[FAIL]} UNRESOLVED={outcomes[UNRESOLVED]} ({rate:.1f} trials/s)"
             )
 
     total_time = time.time() - t_start
@@ -403,6 +428,7 @@ def run_fuzzing_campaign(
         "trials": trials,
         "outcomes": outcomes,
         "failures": failures,
+        "unresolved": unresolved,
         "total_time": total_time,
     }
 
@@ -467,7 +493,15 @@ def main():
         max_mutations=args.max_mutations,
     )
 
-    if results["outcomes"][FAIL] > 0 or results["outcomes"][UNRESOLVED] > 0:
+    unexpected_unresolved = (
+        results["outcomes"][UNRESOLVED] > 0
+        if not args.mutate
+        else any(
+            not item["reason"].startswith("Invalid board rejected:")
+            for item in results["unresolved"]
+        )
+    )
+    if results["outcomes"][FAIL] > 0 or unexpected_unresolved:
         sys.exit(1)
     sys.exit(0)
 
