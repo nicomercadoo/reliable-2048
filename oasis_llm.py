@@ -6,6 +6,8 @@ utilizando LLMs a través de OpenRouter.
 
 import argparse
 import json
+import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -13,7 +15,24 @@ from typing import Dict, List, Optional, Tuple
 
 import requests
 
-from api_key import API_KEY
+API_KEY: Optional[str] = None
+
+
+def resolve_api_key(cli_key: Optional[str] = None) -> str:
+    """Prioridad: argumento --api-key > variable OPENROUTER_API_KEY > api_key.py"""
+    key = cli_key or os.environ.get("OPENROUTER_API_KEY")
+    if key:
+        return key
+    try:
+        from api_key import API_KEY as file_key
+    except ImportError:
+        print(
+            "❌ No se encontró API key: usá --api-key, la variable OPENROUTER_API_KEY "
+            "o creá api_key.py con API_KEY = '...'"
+        )
+        sys.exit(1)
+    return file_key
+
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
@@ -478,7 +497,18 @@ def main():
         help=f"Carpeta donde se guardarán las conversaciones en Markdown (default: {DEFAULT_OUTPUT_DIR})",
     )
 
+    parser.add_argument(
+        "-k",
+        "--api-key",
+        type=str,
+        default=None,
+        help="API key de OpenRouter (default: env OPENROUTER_API_KEY, o api_key.py)",
+    )
+
     args = parser.parse_args()
+
+    global API_KEY
+    API_KEY = resolve_api_key(args.api_key)
 
     if not args.source.exists():
         print(f"Error: No se encontró el código fuente en '{args.source}'.")
