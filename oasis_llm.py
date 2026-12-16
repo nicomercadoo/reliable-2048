@@ -118,11 +118,8 @@ def call_llm(messages: List[Dict], model: str = DEFAULT_MODEL) -> Dict:
     return data["choices"][0]["message"]
 
 
-def build_initial_prompt(
-    source_code: str,
-    assertion: str,
-    mode: str,
-) -> str:
+def build_task(mode: str) -> str:
+    """Texto de la tarea solicitada al modelo según el modo de análisis."""
     if mode == "fp":
         task = (
             "Tipo de aserción indicado: **Falso Positivo (demasiado fuerte)**.\n"
@@ -157,10 +154,26 @@ def build_initial_prompt(
             "No agregues explicaciones adicionales ni propongas una aserción refinada."
         )
 
+    return task
+
+
+def build_initial_prompt(
+    source_code: str,
+    assertion: str,
+    mode: str,
+) -> str:
     return (
         f"### Código Fuente del Programa:\n```java\n{source_code}\n```\n\n"
         f"### Aserción a evaluar:\n`{assertion}`\n\n"
-        f"### Tarea solicitada:\n{task}"
+        f"### Tarea solicitada:\n{build_task(mode)}"
+    )
+
+
+def build_refinement_prompt(assertion: str, mode: str) -> str:
+    """Prompt de una iteración posterior: evalúa la versión refinada de la aserción."""
+    return (
+        f"### Aserción refinada a evaluar:\n`{assertion}`\n\n"
+        f"### Tarea solicitada:\n{build_task(mode)}"
     )
 
 
@@ -199,6 +212,7 @@ def save_conversation_markdown(
     model: str,
     messages: List[Dict],
     decision: Optional[str],
+    versions: Optional[List[str]] = None,
 ) -> Path:
     """
     Crea un archivo Markdown nuevo por sesión dentro de `output_dir` y devuelve su ruta.
@@ -217,12 +231,10 @@ def save_conversation_markdown(
 
     if decision is None:
         decision_str = "Sin decisión (Saltada)"
-    elif decision == "DESCARTADA":
-        decision_str = "Descartada (`DESCARTADA`)"
     elif decision == assertion:
-        decision_str = f"Aceptada sin cambios: `{decision}`"
+        decision_str = f"No refinable sin cambios: `{decision}`"
     else:
-        decision_str = f"Aceptada / Refinada: `{decision}`"
+        decision_str = f"Refinada (no refinable): `{decision}`"
 
     lines: List[str] = [
         "# Conversación OASIs-LLM\n",
@@ -232,6 +244,12 @@ def save_conversation_markdown(
         f"- **Modelo:** `{model}`",
         f"- **Decisión final:** {decision_str}\n",
     ]
+
+    if versions:
+        lines.append("### Historial de versiones")
+        for n, version in enumerate(versions, start=1):
+            lines.append(f"{n}. `{version}`")
+        lines.append("")
 
     assistant_turn = 0
     user_followup = 0
@@ -252,7 +270,7 @@ def save_conversation_markdown(
             lines.append("\n</details>\n")
         elif role == "user":
             user_followup += 1
-            lines.append(f"### Usuario (Repregunta {user_followup})\n")
+            lines.append(f"### Usuario (Refinamiento {user_followup})\n")
             lines.append(f"{content}\n")
         elif role == "assistant":
             assistant_turn += 1
@@ -340,7 +358,10 @@ def interactive_refinement_loop(
 ) -> Optional[str]:
     """
     Inicia la sesión interactiva con el LLM para una aserción y permite al usuario
-    hacer repreguntas o definir la aserción refinada final.
+    refinar la aserción iterativamente: en cada vuelta el modelo evalúa la última versión
+    ingresada por el usuario. La sesión termina sola cuando el modelo indica que la
+    aserción no puede ser refinada (la última versión queda como decisión final), o
+    cuando el usuario sale sin decisión.
     Al finalizar la sesión, guarda la conversación en un archivo Markdown nuevo dentro de `output_dir`.
     """
     messages: List[Dict] = [
@@ -351,6 +372,8 @@ def interactive_refinement_loop(
         },
     ]
     decision: Optional[str] = None
+    current = assertion
+    versions: List[str] = [assertion]
 
     try:
         while True:
@@ -385,60 +408,43 @@ def interactive_refinement_loop(
 
             if is_non_refinable_response(feedback_content):
                 print(
-                    "\nEl modelo indicó que la aserción no puede ser refinada (no se permiten repreguntas)."
+                    "\nEl modelo indicó que la aserción no puede ser refinada. "
+                    "Fin de la sesión."
                 )
-                while True:
-                    print("\nOpciones (Decisión del usuario):")
-                    print("  [a] Aceptar la aserción actual")
-                    print("  [d] Descartar la aserción (marcar como eliminada)")
-                    print("  [s] Saltar / volver al menú principal")
+                print(f"Aserción final: {current}")
+                decision = current
+                return current
 
-                    choice = input("\nSeleccione una opción [a/d/s]: ").strip().lower()
+            print("\nOpciones (Decisión del usuario):")
+            print("  [r] Refinar la aserción (ingresar nueva versión y volver a consultar)")
+            print("  [s] Salir sin decisión / volver al menú principal")
 
-                    if choice == "a":
-                        print(f"Aserción aceptada: {assertion}")
-                        decision = assertion
-                        return assertion
-                    elif choice == "d":
-                        print("Aserción descartada por el usuario.")
-                        decision = "DESCARTADA"
-                        return "DESCARTADA"
-                    elif choice == "s":
-                        return None
-                    elif choice == "r":
-                        print(
-                            "No se puede repreguntar cuando la aserción no puede ser refinada."
-                        )
-                    else:
-                        print("Opción no válida. Elegí entre [a/d/s].")
+            while True:
+                choice = input("\nSeleccione una opción [r/s]: ").strip().lower()
+                if choice == "s":
+                    return None
+                if choice == "r":
+                    break
+                print("Opción no válida. Elegí entre [r/s].")
 
-            print("\nOpciones de refinamiento (Decisión del usuario):")
-            print("  [r] Repreguntar / pedir otro test o mutante al modelo")
-            print("  [a] Aceptar / escribir la versión refinada final de la aserción")
-            print("  [d] Descartar la aserción (marcar como eliminada)")
-            print("  [s] Saltar / volver al menú principal")
-
-            choice = input("\nSeleccione una opción [r/a/d/s]: ").strip().lower()
-
-            if choice == "r":
-                follow_up = input("Tu consulta para el LLM: ").strip()
-                if follow_up:
-                    messages.append({"role": "user", "content": follow_up})
-            elif choice == "a":
-                refined = input("Ingresá la aserción refinada final: ").strip()
+            while True:
+                refined = input(
+                    "Ingresá la nueva versión de la aserción (vacío para cancelar y salir): "
+                ).strip()
                 if refined:
-                    print(f"Aserción refinada registrada: {refined}")
-                    decision = refined
-                    return refined
-            elif choice == "d":
-                print("Aserción descartada por el usuario.")
-                decision = "DESCARTADA"
-                return "DESCARTADA"
-            elif choice == "s":
-                return None
-            else:
-                print("Opción no válida. Volviendo al menú.")
-                return None
+                    break
+                if input("¿Salir sin decisión? [s/n]: ").strip().lower() == "s":
+                    return None
+
+            current = refined
+            versions.append(current)
+            print(f"Aserción refinada registrada: {current}")
+            messages.append(
+                {
+                    "role": "user",
+                    "content": build_refinement_prompt(current, mode),
+                }
+            )
     finally:
         if any(m.get("role") == "assistant" for m in messages):
             try:
@@ -450,6 +456,7 @@ def interactive_refinement_loop(
                     model=model,
                     messages=messages,
                     decision=decision,
+                    versions=versions,
                 )
                 print(f"Conversación guardada en '{saved_file}'.")
             except Exception as exc:
