@@ -36,13 +36,13 @@ Este script maneja automáticamente la descarga del JAR de EvoSuite, establece e
 
 ## Randoop (Generación de Tests)
 
-Para la generación de tests aleatorios con Randoop, cuentas con el script `genRandoopTests.sh`.
+Para la generación de tests aleatorios con Randoop, cuentas con el script `runRandoop.sh`.
 
-### Uso del script `genRandoopTests.sh`
+### Uso del script `runRandoop.sh`
 Acepta como parámetros las clases para las que deseas generar los tests.
 
 ```bash
-./genRandoopTests.sh ar.edu.unrc.game2048.Board ar.edu.unrc.game2048.Cell
+./runRandoop.sh ar.edu.unrc.game2048.Board ar.edu.unrc.game2048.Cell
 ```
 *Características:*
 - Recompila el proyecto asegurando que Randoop analice el bytecode más reciente.

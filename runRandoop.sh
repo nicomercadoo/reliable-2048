@@ -5,7 +5,7 @@ omit_method_file="omit-methods.regex"
 # 1. Validar que se haya pasado al menos una clase como argumento[cite: 2]
 if [[ "$#" -eq 0 ]]; then
     echo "Error: Debes proporcionar al menos una clase."
-    echo "Uso: ./generar_tests.sh ar.edu.unrc.game2048.Cell ar.edu.unrc.game2048.Board"
+    echo "Uso: ./runRandoop.sh ar.edu.unrc.game2048.Cell ar.edu.unrc.game2048.Board"
     exit 1
 fi
 

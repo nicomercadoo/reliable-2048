@@ -62,9 +62,9 @@ Las siguientes modificaciones fueron aplicadas al proyecto:
 
 ### Generación automática con Randoop y `omit-methods.regex`
 
-Para automatizar la exploración de casos de prueba con Randoop se configuró el script `genRandoopTests.sh`, el cual compila el proyecto y ejecuta el generador de secuencias de tests unitarios:
+Para automatizar la exploración de casos de prueba con Randoop se configuró el script `runRandoop.sh`, el cual compila el proyecto y ejecuta el generador de secuencias de tests unitarios:
 
-1. **Funcionamiento de `genRandoopTests.sh`**:
+1. **Funcionamiento de `runRandoop.sh`**:
    - Define el classpath incluyendo las clases compiladas del juego y el jar ejecutable de Randoop (`randoop-all`).
    - Invoca el generador `randoop.main.GenTests` indicando las clases a testear (`ar.edu.unrc.game2048.Board`, `ar.edu.unrc.game2048.Cell`, `ar.edu.unrc.game2048.MockRNG`), estableciendo un límite temporal (`--time-limit`) y restringiendo la longitud de las secuencias generadas.
    - Centraliza los tests generados en un paquete específico (`randoopTests`) estructurados en clases particionadas (`RegressionTest0.java`, `RegressionTest1.java`, etc.) junto a una suite general (`RegressionTest.java`).`
