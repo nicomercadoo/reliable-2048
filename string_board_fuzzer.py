@@ -63,17 +63,16 @@ def build_grammar(size: int, win_val: int) -> Dict[str, List[str]]:
 # Grammar Fuzzer
 # ---------------------------------------------------------------------------
 
+# () is the capture group
+# only strings that start and finish with < >
+# [^<> ]* indicates that cannot be <, > and a whitespace inside the text
 RE_NONTERMINAL = re.compile(r"(<[^<> ]*>)")
 
 
+# if it's a terminal then stop expanding
 def nonterminals(expansion: str) -> List[str]:
     """Returns all nonterminal symbols in an expansion string."""
     return RE_NONTERMINAL.findall(expansion)
-
-
-def is_nonterminal(constant: str) -> bool:
-    """Checks whether a given symbol is a nonterminal."""
-    return RE_NONTERMINAL.match(constant) is not None
 
 
 class GrammarFuzzer:
@@ -88,6 +87,8 @@ class GrammarFuzzer:
     def fuzz(self) -> str:
         """Derives a terminal string starting from start_symbol."""
         term = self.start_symbol
+        # the fuzzer explores the grammar and then stops when finds terminals
+        # in that moment, the replacement of the <cell> non_terminal is done
         while nonterminals(term):
             for nt in nonterminals(term):
                 expansions = self.grammar.get(nt)
@@ -300,7 +301,11 @@ class BoardCLIRunner:
         rejection_marker = "Invalid board rejected:"
         if rejection_marker in result.stdout:
             after_marker = result.stdout.split(rejection_marker, 1)[1].strip()
-            detail = after_marker.splitlines()[0] if after_marker else "IllegalArgumentException"
+            detail = (
+                after_marker.splitlines()[0]
+                if after_marker
+                else "IllegalArgumentException"
+            )
             return result, UNRESOLVED, f"{rejection_marker} {detail}"
 
         return result, PASS, "Clean execution"
