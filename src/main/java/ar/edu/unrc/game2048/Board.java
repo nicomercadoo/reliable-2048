@@ -182,6 +182,12 @@ public class Board {
         if (boardStr == null) {
             throw new IllegalArgumentException("Board string cannot be null");
         }
+        for (int i = 0; i < boardStr.length(); i++) {
+            char ch = boardStr.charAt(i);
+            if (ch < ' ' || ch == 127) {
+                throw new IllegalArgumentException("Board string contains control character at index " + i);
+            }
+        }
         String trimmed = boardStr.trim();
         if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) {
             throw new IllegalArgumentException("Board string must start with '[' and end with ']': " + boardStr);
@@ -205,17 +211,17 @@ public class Board {
             if (token.isEmpty()) {
                 throw new IllegalArgumentException("Empty cell value found at index " + i + " in board string: " + boardStr);
             }
+            if (!token.matches("0|[1-9][0-9]*")) {
+                throw new IllegalArgumentException("Invalid cell value '" + token + "' at index " + i + " in board string: " + boardStr);
+            }
             int val;
             try {
                 val = Integer.parseInt(token);
             } catch (NumberFormatException e) {
                 throw new IllegalArgumentException("Invalid cell value '" + token + "' at index " + i + " in board string: " + boardStr, e);
             }
-            if (val < 0) {
-                throw new IllegalArgumentException("Cell value cannot be negative: " + val + " at index " + i);
-            }
-            if (val > 0 && !MathUtils.isPowerOfTwo(val)) {
-                throw new IllegalArgumentException("Cell value must be 0 or a power of two: " + val + " at index " + i);
+            if (val != 0 && (val < 2 || !MathUtils.isPowerOfTwo(val))) {
+                throw new IllegalArgumentException("Cell value must be 0 or a power of two >= 2: " + val + " at index " + i);
             }
             values[i] = val;
         }
