@@ -17,8 +17,7 @@ public class MainCLI {
         this.scanner = new Scanner(System.in);
 
         System.out.print("Enter a board size: ");
-        String rawSizeInput = this.scanner.nextLine();
-        String sizeInput = rawSizeInput.trim();
+        String sizeInput = this.scanner.nextLine().trim();
 
         if (sizeInput.startsWith("[")) {
             System.out.print("Enter a winning value: ");
@@ -26,7 +25,7 @@ public class MainCLI {
             int winningValue = winningValueInput.isEmpty()
                 ? Board.DEFAULT_WINNING_VALUE
                 : Integer.parseInt(winningValueInput);
-            this.board = new Board(rawSizeInput, winningValue);
+            this.board = new Board(sizeInput, winningValue);
         } else {
             System.out.print("Enter a winning value: ");
             String winningValueInput = this.scanner.nextLine().trim();
@@ -136,20 +135,19 @@ public class MainCLI {
     }
 
     public static void main(String[] args) {
-        MainCLI game;
         try {
+            MainCLI game;
             if (args.length == 0) {
                 game = new MainCLI();
             } else if (args.length == 1) {
-                game = new MainCLI(args[0]);
+                game = new MainCLI(args[0].trim());
             } else {
                 int winningValue = Integer.parseInt(args[1].trim());
-                game = new MainCLI(args[0], winningValue);
+                game = new MainCLI(args[0].trim(), winningValue);
             }
+            game.play();
         } catch (IllegalArgumentException e) {
             System.out.println("Invalid board rejected: " + e.getMessage());
-            return;
         }
-        game.play();
     }
 }
